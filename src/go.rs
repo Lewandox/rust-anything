@@ -448,6 +448,7 @@ pub fn go(opts: &Options) -> Result<Outcome> {
             Lang::Ts | Lang::Python => {
                 let c = crate::from_tests::capture(&crate_dir, opts.command)?;
                 _run_inputs.track(&c.inputs);
+                crate::from_tests::publish_test_inputs(&crate_dir, &c.inputs)?;
                 captured_calls = c.per_function.values().sum();
                 say(&mut steps, captured_line(captured_calls));
                 (captured_calls > 0).then_some(c.inputs)
