@@ -2325,10 +2325,10 @@ thread_local! {
 
 impl AppRecordLock {
     fn take(repo: &Path) -> Result<Self> {
-        use sha2::{Digest, Sha256};
-        let hash = Sha256::digest(repo.as_os_str().as_encoded_bytes());
-        let hex: String = hash.iter().take(16).map(|b| format!("{b:02x}")).collect();
-        let path = std::env::temp_dir().join(format!("rust-anything-app-record-{hex}.lock"));
+        let lock_dir = repo.join("target").join("rust-anything");
+        std::fs::create_dir_all(&lock_dir)
+            .with_context(|| format!("creating {}", lock_dir.display()))?;
+        let path = lock_dir.join("app-record.lock");
         if APP_RECORD_HELD.with(|held| held.borrow().iter().any(|p| p == &path)) {
             return Ok(Self(None));
         }
