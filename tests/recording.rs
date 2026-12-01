@@ -1382,3 +1382,130 @@ fn a_float_tolerance_changed_after_recording_is_tampering() {
     assert!(verify().ok(), "{:?}", verify().problems);
     std::fs::remove_dir_all(&root).unwrap();
 }
+
+#[test]
+fn concurrent_python_from_tests_captures_isolate_each_runs_calls_and_leave_no_raw_file() {
+    let Some(py) = common::python() else {
+        return;
+    };
+    let root = project(
+        "concurrent-capture",
+        &[
+            (
+                "pyproject.toml",
+                "[project]\nname = \"twice\"\nversion = \"0.1.0\"\n",
+            ),
+            ("twice.py", "def twice(n: int) -> int:\n    return n * 2\n"),
+            (
+                "test_a.py",
+                "import pathlib, time\nfrom twice import twice\npathlib.Path('a.ready').write_text('1')\ndeadline = time.monotonic() + 5.0\nwhile not pathlib.Path('b.ready').exists() and time.monotonic() < deadline:\n    time.sleep(0.01)\ntwice(101)\ntime.sleep(0.05)\ntwice(102)\n",
+            ),
+            (
+                "test_b.py",
+                "import pathlib, time\nfrom twice import twice\npathlib.Path('b.ready').write_text('1')\ndeadline = time.monotonic() + 5.0\nwhile not pathlib.Path('a.ready').exists() and time.monotonic() < deadline:\n    time.sleep(0.01)\ntwice(201)\ntime.sleep(0.05)\ntwice(202)\n",
+            ),
+        ],
+    );
+    let crate_dir = root.join("port");
+    let bridged = common::cli()
+        .arg("bridge")
+        .arg(&root)
+        .arg("twice.py")
+        .arg("--out")
+        .arg(&crate_dir)
+        .output()
+        .unwrap();
+    assert!(bridged.status.success(), "{bridged:?}");
+
+    let dir_a = crate_dir.clone();
+    let dir_b = crate_dir.clone();
+    let py_a = py.to_string();
+    let py_b = py.to_string();
+    let t_a = std::thread::spawn(move || {
+        rust_anything::from_tests::capture(&dir_a, &[py_a, "test_a.py".into()])
+    });
+    let t_b = std::thread::spawn(move || {
+        rust_anything::from_tests::capture(&dir_b, &[py_b, "test_b.py".into()])
+    });
+    let cap_a = t_a.join().unwrap().unwrap();
+    let cap_b = t_b.join().unwrap().unwrap();
+    assert!(cap_a.tests_passed, "{cap_a:?}");
+    assert!(cap_b.tests_passed, "{cap_b:?}");
+
+    let inputs_a = std::fs::read_to_string(&cap_a.inputs).unwrap();
+    let inputs_b = std::fs::read_to_string(&cap_b.inputs).unwrap();
+
+    assert!(
+        inputs_a.contains("[101]") && inputs_a.contains("[102]"),
+        "run A missing calls:\n{inputs_a}"
+    );
+    assert!(
+        !inputs_a.contains("[201]") && !inputs_a.contains("[202]"),
+        "run A saw run B's calls:\n{inputs_a}"
+    );
+    assert!(
+        inputs_b.contains("[201]") && inputs_b.contains("[202]"),
+        "run B missing calls:\n{inputs_b}"
+    );
+    assert!(
+        !inputs_b.contains("[101]") && !inputs_b.contains("[102]"),
+        "run B saw run A's calls:\n{inputs_b}"
+    );
+
+    let stray_raw: Vec<_> = std::fs::read_dir(&crate_dir)
+        .unwrap()
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|n| n.starts_with("test-calls") && n.ends_with(".raw.jsonl"))
+        .collect();
+    assert!(
+        stray_raw.is_empty(),
+        "leftover raw capture files: {stray_raw:?}"
+    );
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn failed_from_tests_spawn_leaves_no_raw_capture_file() {
+    let Some(_py) = common::python() else {
+        return;
+    };
+    let root = project(
+        "failed-spawn",
+        &[
+            (
+                "pyproject.toml",
+                "[project]\nname = \"twice\"\nversion = \"0.1.0\"\n",
+            ),
+            ("twice.py", "def twice(n: int) -> int:\n    return n * 2\n"),
+        ],
+    );
+    let crate_dir = root.join("port");
+    let bridged = common::cli()
+        .arg("bridge")
+        .arg(&root)
+        .arg("twice.py")
+        .arg("--out")
+        .arg(&crate_dir)
+        .output()
+        .unwrap();
+    assert!(bridged.status.success(), "{bridged:?}");
+
+    let err = rust_anything::from_tests::capture(
+        &crate_dir,
+        &["rust-anything-no-such-test-runner-xyz".into()],
+    );
+    assert!(err.is_err());
+
+    let stray_raw: Vec<_> = std::fs::read_dir(&crate_dir)
+        .unwrap()
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|n| n.starts_with("test-calls") && n.ends_with(".raw.jsonl"))
+        .collect();
+    assert!(
+        stray_raw.is_empty(),
+        "leftover raw capture files: {stray_raw:?}"
+    );
+    let _ = std::fs::remove_dir_all(&root);
+}

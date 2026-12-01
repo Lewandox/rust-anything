@@ -1236,8 +1236,11 @@ fn run() -> Result<ExitCode> {
             let float_tolerance = float_tolerance
                 .map(|t| rust_anything::tolerance::check_bounded(t, allow_large_tolerance))
                 .transpose()?;
+            let mut _run_inputs = rust_anything::from_tests::RunInputsGuard::new(&crate_dir);
+            let mut captured_inputs = None;
             let inputs = if from_tests {
                 let c = rust_anything::from_tests::capture(&crate_dir, &test_command)?;
+                _run_inputs.track(&c.inputs);
                 let total_calls = c.per_function.values().sum::<usize>();
                 let call_noun = if total_calls == 1 { "call" } else { "calls" };
                 say!(
@@ -1255,15 +1258,21 @@ fn run() -> Result<ExitCode> {
                 for s in &c.skipped {
                     say!("  not captured: {s}");
                 }
-                Some(rust_anything::from_tests::with_own_inputs(
+                let combined = rust_anything::from_tests::with_own_inputs(
                     &crate_dir,
                     inputs.as_deref(),
                     &c.inputs,
-                )?)
+                )?;
+                _run_inputs.track(&combined);
+                captured_inputs = Some(c.inputs);
+                Some(combined)
             } else {
                 inputs
             };
             let _lock = rust_anything::fuzz::RecordingLock::take_recovered(&crate_dir)?;
+            if let Some(captured) = &captured_inputs {
+                rust_anything::from_tests::publish_test_inputs(&crate_dir, captured)?;
+            }
             let settings = rust_anything::recording::Settings::save(&crate_dir)?;
             let recorded = (|| {
                 if let Some(t) = float_tolerance {
