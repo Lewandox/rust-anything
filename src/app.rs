@@ -2251,7 +2251,15 @@ pub(crate) fn reserve_case_name(
     name
 }
 
-/// A `--fresh` snapshot taken beside `dest`, which it replaces only once committed.
+static NEXT_SNAPSHOT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn next_snapshot_id() -> String {
+    let seq = NEXT_SNAPSHOT_ID.fetch_add(1, Ordering::Relaxed);
+    format!("{}-{seq}", std::process::id())
+}
+
+/// A `--fresh` snapshot taken beside `dest` in a per-run folder, which it replaces only once
+/// committed.
 struct PendingSnapshot {
     dir: Option<PathBuf>,
     dest: PathBuf,
@@ -2260,7 +2268,7 @@ struct PendingSnapshot {
 impl PendingSnapshot {
     fn take(repo: &Path, fresh: &[String], dest: PathBuf) -> Result<Self> {
         let mut name = dest.file_name().unwrap_or_default().to_os_string();
-        name.push(".pending");
+        name.push(format!(".pending-{}", next_snapshot_id()));
         let pending = dest.with_file_name(name);
         let mut snapshot = PendingSnapshot {
             dir: Some(pending.clone()),
@@ -2281,7 +2289,7 @@ impl PendingSnapshot {
             return Ok(());
         };
         let mut name = self.dest.file_name().unwrap_or_default().to_os_string();
-        name.push(".old");
+        name.push(format!(".old-{}", next_snapshot_id()));
         let old = self.dest.with_file_name(name);
         let _ = std::fs::remove_dir_all(&old);
         let moved = std::fs::rename(&self.dest, &old).is_ok();
@@ -2306,12 +2314,68 @@ impl Drop for PendingSnapshot {
     }
 }
 
+/// Per-repository lock held across `app::record`, so two concurrent records of one repository take
+/// turns instead of racing on `cases_dir` or `.pending` snapshots.
+struct AppRecordLock(Option<(std::fs::File, PathBuf)>);
+
+thread_local! {
+    static APP_RECORD_HELD: std::cell::RefCell<Vec<PathBuf>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+impl AppRecordLock {
+    fn take(repo: &Path) -> Result<Self> {
+        use sha2::{Digest, Sha256};
+        let hash = Sha256::digest(repo.as_os_str().as_encoded_bytes());
+        let hex: String = hash.iter().take(16).map(|b| format!("{b:02x}")).collect();
+        let path = std::env::temp_dir().join(format!("rust-anything-app-record-{hex}.lock"));
+        if APP_RECORD_HELD.with(|held| held.borrow().iter().any(|p| p == &path)) {
+            return Ok(Self(None));
+        }
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(&path)
+            .with_context(|| format!("opening {}", path.display()))?;
+        loop {
+            match file.try_lock() {
+                Ok(()) => break,
+                Err(std::fs::TryLockError::WouldBlock) if crate::mcp::cancelled() => {
+                    bail!("the wait for the app recording lock was stopped: the call was cancelled")
+                }
+                Err(std::fs::TryLockError::WouldBlock) => {
+                    std::thread::sleep(Duration::from_millis(50))
+                }
+                Err(std::fs::TryLockError::Error(e)) => return Err(e.into()),
+            }
+        }
+        APP_RECORD_HELD.with(|held| held.borrow_mut().push(path.clone()));
+        Ok(Self(Some((file, path))))
+    }
+}
+
+impl Drop for AppRecordLock {
+    fn drop(&mut self) {
+        if let Some((file, path)) = self.0.take() {
+            let _ = file.unlock();
+            APP_RECORD_HELD.with(|held| {
+                let mut held = held.borrow_mut();
+                if let Some(pos) = held.iter().rposition(|p| p == &path) {
+                    held.remove(pos);
+                }
+            });
+        }
+    }
+}
+
 pub fn record(opts: &RecordOptions) -> Result<RecordOutcome> {
     check_timeout(opts.timeout_secs)?;
     let repo = opts
         .repo
         .canonical()
         .with_context(|| format!("no folder {}", opts.repo.display()))?;
+    let _record_lock = AppRecordLock::take(&repo)?;
     let existing = Config::load(&repo)?;
     // The names the last recording wrote, and whether it wrote them to `http/` or to the CLI
     // folder: they are a recording's only in that folder.
@@ -5007,5 +5071,54 @@ mod tests {
         );
         // A partial value in the expected file is a mismatch too, even against itself.
         assert!(compare_floats(&two[..12], &two[..12], 8, None).is_some());
+    }
+
+    #[test]
+    fn pending_snapshots_use_distinct_staging_dirs_and_clean_up_on_drop() {
+        let dir = temp_dir("snapshot-concurrent").unwrap();
+        let repo_a = dir.join("repo_a");
+        let repo_b = dir.join("repo_b");
+        std::fs::create_dir_all(repo_a.join("proj")).unwrap();
+        std::fs::create_dir_all(repo_b.join("proj")).unwrap();
+        std::fs::write(repo_a.join("proj/state.txt"), "one\n").unwrap();
+        std::fs::write(repo_b.join("proj/state.txt"), "two\n").unwrap();
+        let dest = dir.join("cases/files");
+        std::fs::create_dir_all(dest.parent().unwrap()).unwrap();
+
+        let fresh = vec!["proj/".to_string()];
+        let snap_a = PendingSnapshot::take(&repo_a, &fresh, dest.clone()).unwrap();
+        let snap_b = PendingSnapshot::take(&repo_b, &fresh, dest.clone()).unwrap();
+        let path_a = snap_a.path().unwrap().to_path_buf();
+        let path_b = snap_b.path().unwrap().to_path_buf();
+
+        assert_ne!(path_a, path_b, "both runs shared one staging folder");
+        assert_eq!(
+            std::fs::read_to_string(path_a.join("state.txt")).unwrap(),
+            "one\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(path_b.join("state.txt")).unwrap(),
+            "two\n"
+        );
+
+        snap_a.commit().unwrap();
+        assert_eq!(
+            std::fs::read_to_string(dest.join("state.txt")).unwrap(),
+            "one\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(path_b.join("state.txt")).unwrap(),
+            "two\n"
+        );
+
+        drop(snap_b);
+        let leftovers: Vec<_> = std::fs::read_dir(dest.parent().unwrap())
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n.contains(".pending") || n.contains(".old"))
+            .collect();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(leftovers.is_empty(), "leftover staging dirs: {leftovers:?}");
     }
 }
