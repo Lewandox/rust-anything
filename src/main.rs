@@ -1271,6 +1271,9 @@ fn run() -> Result<ExitCode> {
                 for s in &c.skipped {
                     say!("  not captured: {s}");
                 }
+                if let Some(notice) = c.capped_notice() {
+                    say!("  {notice}");
+                }
                 let combined = rust_anything::from_tests::with_own_inputs(
                     &crate_dir,
                     inputs.as_deref(),

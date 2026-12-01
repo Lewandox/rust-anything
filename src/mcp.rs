@@ -1267,13 +1267,18 @@ fn call(name: &str, args: &Value) -> Result<Value> {
                 let combined =
                     crate::from_tests::with_own_inputs(&crate_dir, inputs.as_deref(), &c.inputs)?;
                 _run_inputs.track(&combined);
-                captured_inputs = Some(c.inputs);
+                captured_inputs = Some(c.inputs.clone());
                 inputs = Some(combined);
-                Some(serde_json::json!({
+                let mut summary = serde_json::json!({
                     "per_function": c.per_function,
                     "not_captured": c.skipped,
                     "tests_passed": c.tests_passed,
-                }))
+                });
+                if let Some(bytes) = c.stopped_at_bytes {
+                    summary["stopped_at_bytes"] = serde_json::json!(bytes);
+                    summary["warning"] = serde_json::json!(c.capped_notice());
+                }
+                Some(summary)
             };
             let _lock = crate::fuzz::RecordingLock::take_recovered(&crate_dir)?;
             if let Some(captured_path) = &captured_inputs {

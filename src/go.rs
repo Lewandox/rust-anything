@@ -451,6 +451,9 @@ pub fn go(opts: &Options) -> Result<Outcome> {
                 crate::from_tests::publish_test_inputs(&crate_dir, &c.inputs)?;
                 captured_calls = c.per_function.values().sum();
                 say(&mut steps, captured_line(captured_calls));
+                if let Some(notice) = c.capped_notice() {
+                    say(&mut steps, notice);
+                }
                 (captured_calls > 0).then_some(c.inputs)
             }
             _ => {
