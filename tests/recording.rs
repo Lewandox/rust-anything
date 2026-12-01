@@ -1452,7 +1452,7 @@ fn concurrent_python_from_tests_captures_isolate_each_runs_calls_and_leave_no_ra
         "run B saw run A's calls:\n{inputs_b}"
     );
 
-    let stray_raw: Vec<_> = std::fs::read_dir(&crate_dir)
+    let stray_raw: Vec<_> = std::fs::read_dir(crate_dir.join("target/from-tests"))
         .unwrap()
         .flatten()
         .map(|e| e.file_name().to_string_lossy().into_owned())
@@ -1497,7 +1497,7 @@ fn failed_from_tests_spawn_leaves_no_raw_capture_file() {
     );
     assert!(err.is_err());
 
-    let stray_raw: Vec<_> = std::fs::read_dir(&crate_dir)
+    let stray_raw: Vec<_> = std::fs::read_dir(crate_dir.join("target/from-tests"))
         .unwrap()
         .flatten()
         .map(|e| e.file_name().to_string_lossy().into_owned())

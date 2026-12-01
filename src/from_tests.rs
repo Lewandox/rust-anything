@@ -129,7 +129,8 @@ pub fn capture(crate_dir: &Path, command: &[String]) -> Result<Capture> {
     };
     let run_id = next_run_id();
     let run_dir = crate_dir.join("target").join("from-tests");
-    let raw = std::path::absolute(crate_dir.join(format!("test-calls.{run_id}.raw.jsonl")))?;
+    std::fs::create_dir_all(&run_dir).with_context(|| format!("creating {}", run_dir.display()))?;
+    let raw = std::path::absolute(run_dir.join(format!("test-calls.{run_id}.raw.jsonl")))?;
     let _ = std::fs::remove_file(&raw);
     let _raw_guard = RemoveFileOnDrop::new(raw.clone());
     let mut cmd = Command::new(program);
@@ -201,7 +202,6 @@ pub fn capture(crate_dir: &Path, command: &[String]) -> Result<Capture> {
         out.push_str(line);
         out.push('\n');
     }
-    std::fs::create_dir_all(&run_dir).with_context(|| format!("creating {}", run_dir.display()))?;
     let inputs = run_dir.join(format!("test-inputs.{run_id}.jsonl"));
     let mut inputs_guard = RemoveFileOnDrop::new(inputs.clone());
     std::fs::write(&inputs, &out).with_context(|| format!("writing {}", inputs.display()))?;
