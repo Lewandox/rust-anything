@@ -868,6 +868,9 @@ enum AppCmd {
         /// crate with the public API (found by default when there is no main and no server).
         #[arg(long)]
         library: bool,
+        /// Subcommands for the front door (skips command inference). Repeatable or comma-separated.
+        #[arg(long = "command", visible_alias = "commands", value_delimiter = ',')]
+        commands: Vec<String>,
         /// Print the machine-readable report as JSON.
         #[arg(long)]
         json: bool,
@@ -2549,12 +2552,14 @@ fn run_app(command: AppCmd) -> Result<ExitCode> {
             repo,
             no_check,
             library,
+            commands,
             json,
         } => {
             let outcome = front_door::front_door(&front_door::FrontDoorOptions {
                 repo: &repo,
                 library,
                 check: !no_check,
+                commands: &commands,
             })?;
             if json {
                 say!("{}", serde_json::to_string_pretty(&outcome)?);
@@ -2592,6 +2597,9 @@ fn run_app(command: AppCmd) -> Result<ExitCode> {
                 );
                 for file in &outcome.files {
                     say!("  {file}");
+                }
+                for note in &outcome.notes {
+                    say!("- {note}");
                 }
                 if let Some(replay) = &outcome.replay {
                     say_replay(replay);
@@ -2992,5 +3000,40 @@ mod tests {
             rules_empty_hint(Path::new("my repo"), Path::new("my repo/rust/RULES.md")),
             "No port rules yet in my repo/rust/RULES.md. Add one with `rust-anything rules 'my repo' --add \"...\"`."
         );
+    }
+
+    #[test]
+    fn front_door_accepts_repeated_and_comma_commands() {
+        use clap::Parser;
+
+        for argv in [
+            vec![
+                "rust-anything",
+                "app",
+                "front-door",
+                ".",
+                "--command",
+                "check",
+                "--command",
+                "fmt",
+            ],
+            vec![
+                "rust-anything",
+                "app",
+                "front-door",
+                ".",
+                "--commands",
+                "check,fmt",
+            ],
+        ] {
+            let cli = super::Cli::try_parse_from(argv).unwrap();
+            let super::Cmd::App { command } = cli.command else {
+                panic!("expected app");
+            };
+            let super::AppCmd::FrontDoor { commands, .. } = *command else {
+                panic!("expected app front-door");
+            };
+            assert_eq!(commands, ["check", "fmt"]);
+        }
     }
 }

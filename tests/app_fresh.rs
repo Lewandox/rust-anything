@@ -201,6 +201,7 @@ fn a_front_door_in_a_symlinked_rust_dir_finds_the_original() {
         repo: &repo,
         library: false,
         check: true,
+        commands: &[],
     })
     .unwrap();
     let replay = door.replay.unwrap();

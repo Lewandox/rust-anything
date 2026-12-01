@@ -230,6 +230,7 @@ fn front_door_then_wire(repo: &Path) {
         repo,
         library: false,
         check: true,
+        commands: &[],
     })
     .unwrap();
     assert_eq!(
@@ -684,6 +685,7 @@ fn lift_end_to_end(repo: &Path, run: &str, semantics: &Semantics, original: &str
         repo,
         library: false,
         check: true,
+        commands: &[],
     })
     .unwrap();
     let replay = door.replay.unwrap();
@@ -986,6 +988,7 @@ fn wired_with_glue(glue: &str, body: Option<&str>) -> PathBuf {
         repo: &repo,
         library: false,
         check: false,
+        commands: &[],
     })
     .unwrap();
     write_unit(&repo, "cheat-rs", WORDCOUNT_PORT);
