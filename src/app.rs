@@ -2276,15 +2276,7 @@ pub(crate) fn reserve_case_name(
     name
 }
 
-static NEXT_SNAPSHOT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-
-fn next_snapshot_id() -> String {
-    let seq = NEXT_SNAPSHOT_ID.fetch_add(1, Ordering::Relaxed);
-    format!("{}-{seq}", std::process::id())
-}
-
-/// A `--fresh` snapshot taken beside `dest` in a per-run folder, which it replaces only once
-/// committed.
+/// A `--fresh` snapshot taken beside `dest`, which it replaces only once committed.
 struct PendingSnapshot {
     dir: Option<PathBuf>,
     dest: PathBuf,
@@ -2293,7 +2285,7 @@ struct PendingSnapshot {
 impl PendingSnapshot {
     fn take(repo: &Path, fresh: &[String], dest: PathBuf) -> Result<Self> {
         let mut name = dest.file_name().unwrap_or_default().to_os_string();
-        name.push(format!(".pending-{}", next_snapshot_id()));
+        name.push(".pending");
         let pending = dest.with_file_name(name);
         let mut snapshot = PendingSnapshot {
             dir: Some(pending.clone()),
@@ -2314,7 +2306,7 @@ impl PendingSnapshot {
             return Ok(());
         };
         let mut name = self.dest.file_name().unwrap_or_default().to_os_string();
-        name.push(format!(".old-{}", next_snapshot_id()));
+        name.push(".old");
         let old = self.dest.with_file_name(name);
         let _ = std::fs::remove_dir_all(&old);
         let moved = std::fs::rename(&self.dest, &old).is_ok();
@@ -5209,54 +5201,5 @@ mod tests {
         );
         // A partial value in the expected file is a mismatch too, even against itself.
         assert!(compare_floats(&two[..12], &two[..12], 8, None).is_some());
-    }
-
-    #[test]
-    fn pending_snapshots_use_distinct_staging_dirs_and_clean_up_on_drop() {
-        let dir = temp_dir("snapshot-concurrent").unwrap();
-        let repo_a = dir.join("repo_a");
-        let repo_b = dir.join("repo_b");
-        std::fs::create_dir_all(repo_a.join("proj")).unwrap();
-        std::fs::create_dir_all(repo_b.join("proj")).unwrap();
-        std::fs::write(repo_a.join("proj/state.txt"), "one\n").unwrap();
-        std::fs::write(repo_b.join("proj/state.txt"), "two\n").unwrap();
-        let dest = dir.join("cases/files");
-        std::fs::create_dir_all(dest.parent().unwrap()).unwrap();
-
-        let fresh = vec!["proj/".to_string()];
-        let snap_a = PendingSnapshot::take(&repo_a, &fresh, dest.clone()).unwrap();
-        let snap_b = PendingSnapshot::take(&repo_b, &fresh, dest.clone()).unwrap();
-        let path_a = snap_a.path().unwrap().to_path_buf();
-        let path_b = snap_b.path().unwrap().to_path_buf();
-
-        assert_ne!(path_a, path_b, "both runs shared one staging folder");
-        assert_eq!(
-            std::fs::read_to_string(path_a.join("state.txt")).unwrap(),
-            "one\n"
-        );
-        assert_eq!(
-            std::fs::read_to_string(path_b.join("state.txt")).unwrap(),
-            "two\n"
-        );
-
-        snap_a.commit().unwrap();
-        assert_eq!(
-            std::fs::read_to_string(dest.join("state.txt")).unwrap(),
-            "one\n"
-        );
-        assert_eq!(
-            std::fs::read_to_string(path_b.join("state.txt")).unwrap(),
-            "two\n"
-        );
-
-        drop(snap_b);
-        let leftovers: Vec<_> = std::fs::read_dir(dest.parent().unwrap())
-            .unwrap()
-            .flatten()
-            .map(|e| e.file_name().to_string_lossy().into_owned())
-            .filter(|n| n.contains(".pending") || n.contains(".old"))
-            .collect();
-        let _ = std::fs::remove_dir_all(&dir);
-        assert!(leftovers.is_empty(), "leftover staging dirs: {leftovers:?}");
     }
 }
