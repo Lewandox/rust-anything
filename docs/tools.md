@@ -384,6 +384,7 @@ Runs the original's code or commands.
 | `repo` | string | yes | Repository root. |
 | `check` | boolean |  | Build and replay (default true). |
 | `library` | boolean |  | Treat the repository as a library even if it has a main: the front door is a Rust crate with the public API, re-exporting each wired unit's port. Found by default when there is no main and no server. |
+| `commands` | string[] |  | Explicit CLI subcommands (skips command inference from recorded cases). |
 
 ## Wire unit into app
 
