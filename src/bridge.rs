@@ -160,6 +160,9 @@ pub struct Manifest {
     /// Objects match regardless of key order (`record --ignore-key-order`).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub ignore_key_order: bool,
+    /// Errors match on their message as well as their class (`record --messages`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub messages: bool,
     /// What the bindings are for once the port is done (`bridge --end-state`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub end_state: Option<EndState>,
@@ -2158,9 +2161,10 @@ pub fn bridge(opts: &Options) -> Result<Outcome> {
     if crate_dir.exists() && std::fs::read_dir(&crate_dir)?.next().is_some() {
         bail!(
             "{dir} already exists and is not empty; rust-anything never overwrites a port in \
-             progress. Run `rust-anything refresh {dir}` to regenerate the bindings, pass --out or \
+             progress. Run `rust-anything refresh {arg}` to regenerate the bindings, pass --out or \
              --name for a new crate, or remove the folder to start over",
-            dir = crate_dir.display()
+            dir = crate_dir.display(),
+            arg = crate::app::cli_path(&crate_dir)
         );
     }
 
@@ -2182,6 +2186,7 @@ pub fn bridge(opts: &Options) -> Result<Outcome> {
         allocator: opts.allocator,
         float_tolerance: None,
         ignore_key_order: false,
+        messages: false,
         end_state: None,
     };
     // A crate inside its repository names the root relatively, so the committed manifest is
@@ -2256,7 +2261,7 @@ pub fn bridge(opts: &Options) -> Result<Outcome> {
     format_rust(&crate_dir);
     let mut notes = vec![format!(
         "Port each function in src/port.rs, then: rust-anything record {0} && rust-anything build {0} && rust-anything diff {0}",
-        crate_dir.display()
+        crate::app::cli_path(&crate_dir)
     )];
     if unit.parse_errors > 0 {
         notes.push(parse_warning(unit.parse_errors));
@@ -2497,7 +2502,7 @@ fn bridge_ffi(
     format_wrapper(crate_dir);
     let mut notes = vec![format!(
         "Port each function in src/port.rs, then: rust-anything record {0} && rust-anything build {0} && rust-anything diff {0}",
-        crate_dir.display()
+        crate::app::cli_path(crate_dir)
     )];
     for j in kept {
         notes.push(format!(
@@ -2562,7 +2567,7 @@ fn bridge_c(
     let mut notes = vec![
         format!(
             "Port each function in src/port.rs, then: rust-anything record {0} && rust-anything build {0} && rust-anything diff {0}",
-            crate_dir.display()
+            crate::app::cli_path(crate_dir)
         ),
         format!(
             "Link target/release/lib{}.a (or the .so) instead of the C objects; include/{}.h has the prototypes.",

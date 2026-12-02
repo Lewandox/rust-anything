@@ -124,6 +124,7 @@ pub(crate) fn save_recorded_from(
     saved["loosened"] = json!({
         "float_tolerance": m.float_tolerance,
         "ignore_key_order": m.ignore_key_order,
+        "messages": m.messages,
     });
     if let Ok(text) = std::fs::read_to_string(crate_dir.join(crate::harness::CASES)) {
         let n = text.lines().count();
@@ -421,7 +422,7 @@ pub fn stale(crate_dir: &Path, m: &Manifest) -> Option<String> {
             "{} changed since it was recorded: re-run `rust-anything record {}` so the port is \
              checked against what the original does now",
             m.unit,
-            crate_dir.display()
+            crate::app::cli_path(crate_dir)
         )
     })
 }
@@ -524,7 +525,7 @@ pub fn verify(crate_dir: &Path, m: &Manifest, opts: VerifyOptions) -> Verificati
                 "{} is missing although {RECORDED_FROM} says a recording was made: run \
                  `rust-anything record {}` again",
                 crate::harness::CASES,
-                crate_dir.display()
+                crate::app::cli_path(crate_dir)
             ));
             return v;
         }
@@ -532,7 +533,7 @@ pub fn verify(crate_dir: &Path, m: &Manifest, opts: VerifyOptions) -> Verificati
     };
     let lines: Vec<&str> = text.lines().filter(|l| !l.trim().is_empty()).collect();
     v.cases = lines.len();
-    let dir = crate_dir.display();
+    let dir = crate::app::cli_path(crate_dir);
     let legacy = legacy_marked(crate_dir);
     let saved: Option<Value> = std::fs::read_to_string(crate_dir.join(RECORDED_FROM))
         .ok()
@@ -615,6 +616,14 @@ pub fn verify(crate_dir: &Path, m: &Manifest, opts: VerifyOptions) -> Verificati
                         m.float_tolerance.map_or("none".into(), |t| t.to_string()),
                         m.ignore_key_order
                     ));
+                }
+                if was.get("messages").and_then(Value::as_bool) == Some(true) && !m.messages {
+                    v.problems.push(
+                        "the comparison was loosened after `record`: error messages were compared \
+                         and no longer are; record again with the setting you mean, so the \
+                         recording and its verdicts agree"
+                            .into(),
+                    );
                 }
             }
         }
@@ -739,6 +748,11 @@ impl Settings {
 pub struct Loosening {
     pub float_tolerance: Option<f64>,
     pub ignore_key_order: bool,
+    /// Error messages are compared as well as error classes (`record --messages`).
+    pub messages: bool,
+    /// Recorded errors whose message was not compared, only their class: 0 with `messages` on,
+    /// and for languages whose errors always match on their text (Go, C, Swift).
+    pub unchecked_messages: usize,
     /// Entries in `known-diffs.jsonl`.
     pub known_diffs: usize,
     /// Generated inputs `record` could not record (`recorded-from.json`): nothing compared them.
@@ -748,9 +762,22 @@ pub struct Loosening {
 impl Loosening {
     pub fn read(crate_dir: &Path) -> Self {
         let m = Manifest::load(crate_dir).ok();
+        let messages = m.as_ref().is_some_and(|m| m.messages);
+        let by_class = m.as_ref().is_some_and(|m| {
+            !matches!(
+                m.language,
+                crate::lang::Lang::Go | crate::lang::Lang::C | crate::lang::Lang::Swift
+            )
+        });
         Self {
             float_tolerance: m.as_ref().and_then(|m| m.float_tolerance),
             ignore_key_order: m.as_ref().is_some_and(|m| m.ignore_key_order),
+            messages,
+            unchecked_messages: if by_class && !messages {
+                recorded_errors(crate_dir)
+            } else {
+                0
+            },
             known_diffs: known_diffs(crate_dir).map_or(0, |e| e.len()),
             dropped: std::fs::read_to_string(crate_dir.join(RECORDED_FROM))
                 .ok()
@@ -793,6 +820,34 @@ impl Loosening {
         }
         format!("comparison loosened: {}", parts.join(", "))
     }
+
+    /// One line when recorded errors were matched on their class only.
+    pub fn messages_line(&self) -> Option<String> {
+        (self.unchecked_messages > 0).then(|| {
+            format!(
+                "error messages not compared: {} checked by class only (`record --messages` \
+                 compares the text too)",
+                crate::report::count(self.unchecked_messages, "recorded error")
+            )
+        })
+    }
+}
+
+/// Recorded cases that end in an error, a class scenario counting once when any step threw.
+fn recorded_errors(crate_dir: &Path) -> usize {
+    let Ok(text) = std::fs::read_to_string(crate_dir.join(crate::harness::CASES)) else {
+        return 0;
+    };
+    text.lines()
+        .filter(|l| !l.trim().is_empty())
+        .filter_map(|l| crate::harness::parse_deep(l).ok())
+        .filter(|c| {
+            c.get("error").is_some()
+                || c["results"]
+                    .as_array()
+                    .is_some_and(|r| r.iter().any(|step| step.get("error").is_some()))
+        })
+        .count()
 }
 
 const HISTORY: &str = ".rust-anything/diff-history.jsonl";
@@ -1494,5 +1549,52 @@ mod verify_tests {
             .contains("float tolerance 0.5")
         );
         assert_eq!(Loosening::default().line(), "comparison: exact");
+    }
+
+    #[test]
+    fn turning_messages_off_after_record_fails_the_recording() {
+        let (dir, mut m) = recorded("verify-messages");
+        m.messages = true;
+        save_fingerprint(&dir, &m, None).unwrap();
+        assert!(verify(&dir, &m, per_export()).ok());
+        m.messages = false;
+        let v = verify(&dir, &m, per_export());
+        assert!(
+            v.problems
+                .iter()
+                .any(|p| p.contains("error messages were compared")),
+            "{:?}",
+            v.problems
+        );
+        // Turning them on after `record` only holds the port to more.
+        save_fingerprint(&dir, &m, None).unwrap();
+        m.messages = true;
+        assert!(verify(&dir, &m, per_export()).ok());
+    }
+
+    #[test]
+    fn recorded_errors_are_counted_where_only_their_class_is_compared() {
+        let (dir, mut m) = recorded("loosening-messages");
+        std::fs::write(
+            dir.join(crate::harness::CASES),
+            "{\"fn\":\"f\",\"args\":[1],\"ok\":1}\n\
+             {\"fn\":\"f\",\"args\":[2],\"error\":\"bad\",\"error_type\":\"RangeError\"}\n\
+             {\"class\":\"C\",\"ctor\":[],\"calls\":[],\"results\":[{\"ok\":true},{\"error\":\"x\"}]}\n",
+        )
+        .unwrap();
+        m.save(&dir).unwrap();
+        let read = Loosening::read(&dir);
+        assert_eq!((read.messages, read.unchecked_messages), (false, 2));
+        assert!(read.messages_line().unwrap().contains("2 recorded errors"));
+        assert_eq!(read.line(), "comparison: exact");
+        m.messages = true;
+        m.save(&dir).unwrap();
+        let read = Loosening::read(&dir);
+        assert_eq!((read.messages, read.messages_line()), (true, None));
+        // Go, C and Swift compare an error's text already: nothing to say.
+        m.messages = false;
+        m.language = crate::lang::Lang::Go;
+        m.save(&dir).unwrap();
+        assert_eq!(Loosening::read(&dir).messages_line(), None);
     }
 }

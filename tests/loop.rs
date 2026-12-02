@@ -215,8 +215,7 @@ fn record_rejects_a_device_on_host_before_saving_settings() {
     assert_eq!(before, after, "record changed the manifest");
 }
 
-/// #1050: after its summary, `record` says which functions decode a parameter, since generated
-/// strings rarely get past the decode.
+/// #1050: after its summary, `record` points functions that decode a parameter at real inputs.
 #[test]
 fn record_points_a_decoded_parameter_at_inputs() {
     if !common::have("node") {
@@ -276,8 +275,8 @@ fn record_points_a_decoded_parameter_at_inputs() {
     assert_eq!(
         lines,
         [
-            "Decoded inside: payloadDate (`raw`): most generated values fail the decode; give real \
-          payloads with `--inputs`"
+            "Decoded inside: payloadDate (`raw`): generated strings may miss cases that depend \
+             on the decoded content. Record real payloads with `--inputs`."
         ],
         "{stdout}"
     );

@@ -518,7 +518,143 @@ fn pyo3_lone_surrogates_round_trip_through_utf16_marker() {
              assert m.tagged({'$utf16': [97]}) == 'a'\n\
              for bad in ([70000], [-1], [True], [70000, 'x']):\n\
              \x20   got = m.tagged({'$utf16': bad})\n\
-             \x20   assert got == {'$utf16': bad}, (bad, got)\n",
+             \x20   assert got == {'$utf16': bad}, (bad, got)\n\
+             assert m.tagged({'$tuple': [1, 'a']}) == (1, 'a')\n\
+             for same in ({'k': (1, [2, (3, 'x')]), 'n': None}, {1: 'a', 'b': (2,)}, {'one': ({'s'},)},\n\
+             \x20            [{'x'}, b'ab', 2 ** 70, -1.5, True], [(i, str(i)) for i in range(3000)]):\n\
+             \x20   got = m.tagged(same)\n\
+             \x20   assert got == same and repr(got) == repr(same), (same, got)\n",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        check.status.success(),
+        "stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&check.stdout),
+        String::from_utf8_lossy(&check.stderr)
+    );
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn pyo3_lone_surrogate_in_a_string_parameter_is_refused_by_name() {
+    let Some(python) = common::python() else {
+        return;
+    };
+    let root = project(
+        "pyo3-utf16-typed",
+        &[
+            (
+                "pyproject.toml",
+                "[project]\nname = \"scorekit\"\nversion = \"0.1.0\"\n",
+            ),
+            (
+                "scorekit/__init__.py",
+                "def score(a: str, b: str) -> int:\n\
+                 \x20   return len(a) + len(b)\n\n\n\
+                 def total(words: list[str]) -> int:\n\
+                 \x20   return len(words)\n\n\n\
+                 def size(counts: dict[str, int]) -> int:\n\
+                 \x20   return len(counts)\n",
+            ),
+        ],
+    );
+    let dir = root.join("port");
+    bridge::bridge(&bridge::Options {
+        root: &root,
+        unit: "scorekit/",
+        kind: Some(Kind::Pyo3),
+        out: Some(dir.clone()),
+        name: None,
+        force: false,
+        keep: Vec::new(),
+        lang: None,
+        batch: Vec::new(),
+        as_json: Vec::new(),
+        allocator: Default::default(),
+    })
+    .unwrap();
+
+    let inputs = root.join("inputs.jsonl");
+    std::fs::write(
+        &inputs,
+        "{\"fn\": \"score\", \"args\": [\"ab\", \"c\"]}\n\
+         {\"fn\": \"score\", \"args\": [{\"$utf16\": [97, 56553]}, \"c\"]}\n\
+         {\"fn\": \"total\", \"args\": [[\"x\", {\"$utf16\": [55296]}]]}\n\
+         {\"fn\": \"size\", \"args\": [{\"$dict\": [[{\"$utf16\": [56553]}, 1]]}]}\n",
+    )
+    .unwrap();
+    let recorded = harness::record(&RecordOptions {
+        crate_dir: &dir,
+        count: 0,
+        inputs: Some(&inputs),
+        module: None,
+        resolve_from: None,
+        node_args: &[],
+        sandbox: false,
+    })
+    .unwrap();
+    assert_eq!(recorded.cases, 4, "{recorded:?}");
+
+    let port_path = dir.join("src/port.rs");
+    let mut port = std::fs::read_to_string(&port_path).unwrap();
+    for (name, body) in [
+        (
+            "score",
+            "Ok((a.chars().count() + b.chars().count()) as i64)",
+        ),
+        ("total", "Ok(words.len() as i64)"),
+        ("size", "Ok(counts.len() as i64)"),
+    ] {
+        let start = port.find(&format!("pub fn {name}(")).unwrap();
+        let open = start + port[start..].find('{').unwrap();
+        let close = open + port[open..].find("\n}").unwrap();
+        port = format!("{}{{\n    {body}{}", &port[..open], &port[close..]);
+    }
+    assert!(port.contains("counts: serde_json::Value"), "{port}");
+    let port = port.replacen(
+        "counts: serde_json::Value",
+        "counts: std::collections::HashMap<String, i64>",
+        1,
+    );
+    std::fs::write(&port_path, port).unwrap();
+    bridge::refresh(&dir).unwrap();
+
+    harness::build(&dir).unwrap();
+    let outcome = harness::diff(&DiffOptions {
+        crate_dir: &dir,
+        module: None,
+        ignore_key_order: false,
+        node_args: &[],
+        float_tolerance: None,
+    })
+    .unwrap();
+    assert_eq!((outcome.passed, outcome.failed), (1, 3), "{outcome:#?}");
+    let shown = serde_json::to_string(&outcome.mismatches).unwrap();
+    for name in ["'a'", "'words'", "'counts'"] {
+        assert!(
+            shown.contains(&format!(
+                "argument {name}: str holds a lone surrogate, which a Rust String cannot hold"
+            )),
+            "{shown}"
+        );
+    }
+
+    let check = Command::new(python)
+        .env("PYTHONPATH", dir.join("python"))
+        .args([
+            "-c",
+            "import scorekit_rs as m\n\
+             odd = b'hi-\\xe9'.decode('utf-8', 'surrogateescape')\n\
+             assert m.score('ab', 'c') == 3\n\
+             for call, name in ((lambda: m.score('x', odd), 'b'), (lambda: m.total(['x', odd]), 'words'), (lambda: m.size({odd: 1}), 'counts')):\n\
+             \x20   try:\n\
+             \x20       call()\n\
+             \x20   except TypeError as e:\n\
+             \x20       want = f\"argument '{name}': str holds a lone surrogate, which a Rust String cannot hold\"\n\
+             \x20       assert str(e).startswith(want), str(e)\n\
+             \x20   else:\n\
+             \x20       raise AssertionError(name)\n",
         ])
         .output()
         .unwrap();
@@ -1637,7 +1773,8 @@ fn a_bridged_pyo3_crate_passes_clippy() {
             ),
             (
                 "lint/__init__.py",
-                "def same(data: dict) -> dict:\n    return data\n",
+                "def same(data: dict) -> dict:\n    return data\n\n\n\
+                 def greet(name: str, note: str | None = None) -> str:\n    return name\n",
             ),
         ],
     );
@@ -1662,8 +1799,16 @@ fn a_bridged_pyo3_crate_passes_clippy() {
             "unimplemented!(\"port `same` from lint/__init__.py\")",
             "Ok(data)",
             1,
+        )
+        .replacen(
+            "unimplemented!(\"port `greet` from lint/__init__.py\")",
+            "Ok(note.unwrap_or(name))",
+            1,
         );
+    assert!(port.contains("Ok(note.unwrap_or(name))"), "{port}");
     std::fs::write(dir.join("src/port.rs"), &port).unwrap();
+    let lib = std::fs::read_to_string(dir.join("src/lib.rs")).unwrap();
+    assert!(lib.contains("pub fn optional_note("), "{lib}");
     assert!(
         dir.join("src/pyconv.rs").exists(),
         "a JSON-valued unit uses pyconv"

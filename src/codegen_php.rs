@@ -411,7 +411,8 @@ const DRIVER_PHP: &str = r#"namespace {
             return false;
         }
         if (\array_key_exists('error', $expected)) {
-            return \array_key_exists('error', $got) && $expected['error_type'] === $got['error_type'];
+            return \array_key_exists('error', $got) && $expected['error_type'] === $got['error_type']
+                && (\getenv('RUST_ANYTHING_MESSAGES') !== '1' || $expected['error'] === $got['error']);
         }
         return !\array_key_exists('error', $got)
             && \json_encode($expected['ok'], Codec::FLAGS) === \json_encode($got['ok'], Codec::FLAGS);
@@ -539,6 +540,7 @@ mod tests {
             allocator: Default::default(),
             float_tolerance: None,
             ignore_key_order: false,
+            messages: false,
             end_state: None,
         }
     }
@@ -794,6 +796,7 @@ mod tests {
             allocator: Default::default(),
             float_tolerance: None,
             ignore_key_order: false,
+            messages: false,
             end_state: None,
         };
         let api = crate::codegen::PortApi {
@@ -844,6 +847,7 @@ mod tests {
             allocator: Default::default(),
             float_tolerance: None,
             ignore_key_order: false,
+            messages: false,
             end_state: None,
         };
         let php = wrapper(&m, &Default::default());

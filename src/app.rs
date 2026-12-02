@@ -962,12 +962,126 @@ pub(crate) fn shell_quote(word: &str) -> String {
     }
 }
 
+/// Format a path for a suggested command. Keep a cmd-compatible spelling for simple Windows
+/// paths with backticks or typographic quotes when the hint previously printed them bare.
+pub fn cli_path(path: impl AsRef<Path>) -> String {
+    format_cli_word(&path.as_ref().to_string_lossy(), HintWord::BarePath)
+}
+
+pub(crate) fn quoted_cli_path(path: &Path) -> String {
+    format_cli_word(&path.to_string_lossy(), HintWord::QuotedPath)
+}
+
+pub(crate) fn cli_arg(word: &str) -> String {
+    format_cli_word(word, HintWord::Argument)
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum HintWord {
+    BarePath,
+    QuotedPath,
+    Argument,
+}
+
+fn format_cli_word(word: &str, kind: HintWord) -> String {
+    let native_windows = cfg!(windows) && std::env::var_os("MSYSTEM").is_none();
+    cli_word(word, native_windows, kind)
+}
+
+/// Native Windows hints use PowerShell syntax. Prefer double quotes for ordinary paths with
+/// spaces so the same hint also works in cmd. Git Bash uses the POSIX form.
+fn cli_word(word: &str, native_windows: bool, kind: HintWord) -> String {
+    if !native_windows {
+        return shell_quote(word);
+    }
+    // A terminal separator describes a directory. The dot keeps the closing quote away from
+    // the backslash in the native argument parser (notably in Windows PowerShell 5.1).
+    if kind != HintWord::Argument && word.ends_with('\\') && !word.starts_with(r"\\?\") {
+        return cli_word(&format!("{word}."), true, kind);
+    }
+    let bare = !word.is_empty()
+        && word
+            .chars()
+            .all(|c| c.is_alphanumeric() || "/:.-_+=".contains(c));
+    if bare {
+        word.to_string()
+    } else if word.contains(['"', '“', '”', '„', '`']) || word.ends_with('\\') {
+        // cmd reads PowerShell's single quotes literally. Preserve a previously bare argument
+        // only if it contains no whitespace, interpolation or command operators.
+        if kind == HintWord::BarePath
+            && !word.ends_with('`')
+            && word
+                .chars()
+                .all(|c| c.is_alphanumeric() || r"\/:._-+=“”„`".contains(c))
+        {
+            return word.to_owned();
+        }
+        powershell_literal(word)
+    } else if word.contains('$') {
+        // PowerShell expands $name inside double quotes. Leave each dollar just outside a
+        // quoted segment, where it cannot start a variable. cmd joins the same segments.
+        // Start with an unquoted prefix so PowerShell keeps all the pieces in one argument.
+        let plain = word
+            .find(|c: char| !c.is_alphanumeric() && !r"\/:._-".contains(c))
+            .unwrap_or(word.len());
+        // A backslash immediately before an opening quote escapes that quote in native argv.
+        let first = if word[plain..].starts_with('$') {
+            plain
+        } else {
+            word[..plain].trim_end_matches('\\').len()
+        };
+        let mut out = if first == 0 && !word.starts_with('$') {
+            if kind == HintWord::Argument || plain > 1 {
+                // A literal ID cannot gain a path prefix. Keep UNC and device prefixes intact.
+                return powershell_literal(word);
+            }
+            if plain == 1 {
+                // The quoted segment starts with the single root separator. A rooted dot
+                // anchors it without putting a backslash directly before the opening quote.
+                String::from(r"\.")
+            } else {
+                String::from("./")
+            }
+        } else {
+            word[..first].to_owned()
+        };
+        for (i, part) in word[first..].split('$').enumerate() {
+            if i != 0 {
+                out.push('$');
+            }
+            if i == 0 && part.is_empty() {
+                continue;
+            }
+            let body = part.trim_end_matches('\\');
+            out.push('"');
+            out.push_str(body);
+            out.push('"');
+            out.push_str(&part[body.len()..]);
+        }
+        out
+    } else {
+        format!("\"{word}\"")
+    }
+}
+
+fn powershell_literal(word: &str) -> String {
+    let mut literal = String::from("'");
+    for c in word.chars() {
+        if matches!(c, '\'' | '‘' | '’' | '‚' | '‛') {
+            literal.push('\'');
+        }
+        literal.push(c);
+    }
+    literal.push('\'');
+    literal
+}
+
 /// Format a repository path argument for CLI hints, omitted when the caller passed `.`.
 pub fn cli_root_arg(root: &Path) -> String {
     if root == Path::new(".") {
         String::new()
     } else {
-        format!(" {}", shell_quote(&root.display().to_string()))
+        format!(" {}", quoted_cli_path(root))
     }
 }
 
@@ -2367,9 +2481,15 @@ thread_local! {
 
 impl AppRecordLock {
     fn take(repo: &Path) -> Result<Self> {
-        let lock_dir = repo.join("target").join("rust-anything");
+        // Keep one lock even when two recorders have different temporary directories.
+        let lock_dir = repo.join("rust/.app-record");
         std::fs::create_dir_all(&lock_dir)
             .with_context(|| format!("creating {}", lock_dir.display()))?;
+        ensure!(
+            std::fs::symlink_metadata(&lock_dir)?.is_dir(),
+            "{} must be a directory",
+            lock_dir.display()
+        );
         let path = lock_dir.join("app-record.lock");
         if APP_RECORD_HELD.with(|held| held.borrow().iter().any(|p| p == &path)) {
             return Ok(Self(None));
@@ -2392,8 +2512,49 @@ impl AppRecordLock {
                 Err(std::fs::TryLockError::Error(e)) => return Err(e.into()),
             }
         }
+        Self::ignore_files(&lock_dir.join(".gitignore"))?;
         APP_RECORD_HELD.with(|held| held.borrow_mut().push(path.clone()));
         Ok(Self(Some((file, path))))
+    }
+
+    // The recording lock serializes repairs if a previous write stopped halfway.
+    fn ignore_files(path: &Path) -> Result<()> {
+        // replace_bytes stages the repair beside .gitignore using its process ID and sequence.
+        const RULES: &str =
+            "/.gitignore\n/app-record.lock\n/.gitignore.rust-anything.[0-9]*.[0-9]*.tmp\n";
+        match std::fs::File::create_new(path) {
+            Ok(mut file) => {
+                return file
+                    .write_all(RULES.as_bytes())
+                    .with_context(|| format!("writing {}", path.display()));
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(e).with_context(|| format!("creating {}", path.display())),
+        }
+        ensure!(
+            std::fs::symlink_metadata(path)?.is_file(),
+            "{} must be a regular file",
+            path.display()
+        );
+        let mut content = std::fs::read(path)?;
+        let original_len = content.len();
+        for rule in RULES.lines().map(str::as_bytes) {
+            if content
+                .split(|&b| b == b'\n')
+                .any(|line| line.strip_suffix(b"\r").unwrap_or(line) == rule)
+            {
+                continue;
+            }
+            if !content.is_empty() && !content.ends_with(b"\n") {
+                content.push(b'\n');
+            }
+            content.extend_from_slice(rule);
+            content.push(b'\n');
+        }
+        if content.len() != original_len {
+            crate::setup::replace_bytes(path, &content)?;
+        }
+        Ok(())
     }
 }
 
@@ -4202,6 +4363,42 @@ mod tests {
     use super::*;
 
     #[test]
+    fn recording_lock_repairs_missing_ignore_rules_on_retry() {
+        let repo = temp_dir("record-lock-ignore").unwrap();
+        let ignore = repo.join("rust/.app-record/.gitignore");
+        let rules = b"/.gitignore\n/app-record.lock\n/.gitignore.rust-anything.[0-9]*.[0-9]*.tmp\n";
+        drop(AppRecordLock::take(&repo).unwrap());
+        assert_eq!(std::fs::read(&ignore).unwrap(), rules);
+        for (before, after) in [
+            (&b""[..], &rules[..]),
+            (b"/app-record.lock", b"/app-record.lock\n/.gitignore\n/.gitignore.rust-anything.[0-9]*.[0-9]*.tmp\n"),
+            (
+                b"# mine\r\n/.gitignore.rust-anything.[0-9]*.[0-9]*.tmp\r\n/app-record.lock\r\n/.gitignore",
+                b"# mine\r\n/.gitignore.rust-anything.[0-9]*.[0-9]*.tmp\r\n/app-record.lock\r\n/.gitignore",
+            ),
+        ] {
+            std::fs::write(&ignore, before).unwrap();
+            drop(AppRecordLock::take(&repo).unwrap());
+            assert_eq!(std::fs::read(&ignore).unwrap(), after);
+        }
+        std::fs::remove_dir_all(repo).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn recording_lock_leaves_a_symlinked_ignore_file_alone() {
+        let repo = temp_dir("record-lock-symlink").unwrap();
+        let dir = repo.join("rust/.app-record");
+        std::fs::create_dir_all(&dir).unwrap();
+        let target = repo.join("custom");
+        std::fs::write(&target, "custom\n").unwrap();
+        std::os::unix::fs::symlink(&target, dir.join(".gitignore")).unwrap();
+        assert!(AppRecordLock::take(&repo).is_err());
+        assert_eq!(std::fs::read(&target).unwrap(), b"custom\n");
+        std::fs::remove_dir_all(repo).unwrap();
+    }
+
+    #[test]
     fn a_snapshot_that_cannot_be_put_in_place_keeps_the_last_one() {
         let dir = temp_dir("snapshot-commit").unwrap();
         let dest = dir.join("files");
@@ -4257,6 +4454,11 @@ mod tests {
         assert_eq!(shell_quote("$HOME"), "'$HOME'");
         assert_eq!(shell_quote("*.rs"), "'*.rs'");
         assert_eq!(shell_quote("a;b"), "'a;b'");
+        assert_eq!(
+            shell_quote("--node-arg=--import=tsx"),
+            "--node-arg=--import=tsx"
+        );
+        assert_eq!(shell_quote("$(x)"), "'$(x)'");
     }
 
     #[test]
@@ -4312,6 +4514,71 @@ mod tests {
             "tests-format-typescript-conformance-types-never-never-ts"
         );
         assert_eq!(slug(&a).len(), 23);
+    }
+
+    #[test]
+    fn a_path_in_a_hint_survives_being_pasted() {
+        let cli_word = |word, windows| super::cli_word(word, windows, HintWord::BarePath);
+        // Linux and macOS: `shell_quote`.
+        assert_eq!(cli_word("rust/slug-rs", false), "rust/slug-rs");
+        assert_eq!(
+            cli_word("/home/me/my project/rust/slug-rs", false),
+            "'/home/me/my project/rust/slug-rs'"
+        );
+        // Native Windows: ordinary drive paths use double quotes. A PowerShell interpolation
+        // or a trailing backslash in a quoted path needs a literal string.
+        assert_eq!(
+            cli_word(r"C:\Users\me\AppData\Local\Temp\x-rs", true),
+            r#""C:\Users\me\AppData\Local\Temp\x-rs""#
+        );
+        assert_eq!(cli_word("rust/slug-rs", true), "rust/slug-rs");
+        assert_eq!(
+            cli_word(r"C:\Users\First Last\My Projects\rust\slug-rs", true),
+            r#""C:\Users\First Last\My Projects\rust\slug-rs""#
+        );
+        assert_eq!(cli_word(r"C:\pay$\x", true), r#"C:\pay$"\x""#);
+        assert_eq!(cli_word(r"C:\100%\x", true), r#""C:\100%\x""#);
+        assert_eq!(cli_word(r"C:\it's $tax\x", true), r#"C:\it"'s "$"tax\x""#);
+        assert_eq!(cli_word(r"C:\ notes$team", true), r#"C:"\ notes"$"team""#);
+        assert_eq!(cli_word(r"\ notes$team", true), r#"\."\ notes"$"team""#);
+        assert_eq!(
+            super::cli_word("$math.ts", true, HintWord::Argument),
+            r#"$"math.ts""#
+        );
+        assert_eq!(
+            super::cli_word(" math$team.ts", true, HintWord::Argument),
+            "' math$team.ts'"
+        );
+        assert_eq!(cli_word(r"C:\Projects\demo", false), r"'C:\Projects\demo'");
+        assert_eq!(cli_word(r"\\server\share", false), r"'\\server\share'");
+        assert_eq!(cli_word(r"C:\my dir\", true), r#""C:\my dir\.""#);
+        assert_eq!(cli_word(r"C:\it's here\x", true), r#""C:\it's here\x""#);
+        for plain in [r"C:\repo\version`2", r"C:\repo\“Beta”"] {
+            assert_eq!(cli_word(plain, true), plain);
+            assert_eq!(
+                super::cli_word(plain, true, HintWord::QuotedPath),
+                format!("'{plain}'")
+            );
+        }
+        for quoted in [
+            r"C:\my docs\version`2",
+            r"C:\docs&notes\“Beta”",
+            r"C:\$repo\“Beta”",
+        ] {
+            assert_eq!(cli_word(quoted, true), format!("'{quoted}'"));
+        }
+        // A pasted hint is split the way `app record` splits a command line.
+        for windows in [false, true] {
+            let hint = format!(
+                "rust-anything record {}",
+                cli_word("/home/me/my project/rust/x", windows)
+            );
+            assert_eq!(
+                shell_split(&hint).unwrap(),
+                ["rust-anything", "record", "/home/me/my project/rust/x"],
+                "{hint}"
+            );
+        }
     }
 
     #[test]

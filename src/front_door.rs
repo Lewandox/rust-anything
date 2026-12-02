@@ -1217,7 +1217,7 @@ fn wire_unit(opts: &WireOptions) -> Result<WireOutcome> {
             bail!(
                 "{crate_name} does not pass gate ({}): run `rust-anything gate {}` and fix it before wiring",
                 failed.join(", "),
-                crate_dir.display()
+                crate::app::cli_path(&crate_dir)
             );
         }
         Some(true)

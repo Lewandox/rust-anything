@@ -10,7 +10,8 @@ else `serde_json::Value`. `*args`, `**kwargs` and generators keep a function in 
   the original's own class by its dotted path (`Err("mypkg.errors.ParseError: message")`), which
   the bindings import; a class whose constructor takes other arguments than the message, or none,
   is made without running its `__init__` and prints the message, and `except` on it still catches
-  it. `diff` compares the exception type, not the message, and counts a `TypeError`
+  it. `diff` compares the exception type, not the message (both after `record --messages`), and
+  counts a `TypeError`
   from the bindings (arguments they rejected) as agreeing with any error.
 - **None**: `Optional[T]` and `T | None` are `Option<T>`; decide per parameter what `None` means.
   A parameter whose default is neither `None` nor a literal (`lat=LAT`) is `Option<...>` too:
@@ -35,6 +36,13 @@ else `serde_json::Value`. `*args`, `**kwargs` and generators keep a function in 
   away from zero.
 - **NaN in comparisons**: `max(nan, 1, 2)` is `nan` (the first value wins unless a later one
   compares greater); `-0.0 % 1.0` is `0.0`.
+- **Lone surrogates**: a `str` can hold one (from `errors="surrogateescape"`), a Rust `String`
+  cannot. Where the port takes a `String` (alone, in a list, as a dict key or a struct field) the
+  bindings raise `TypeError: argument 'a': str holds a lone surrogate, which a Rust String cannot
+  hold`, and `diff` shows the case as a mismatch where the original returned. To carry such
+  strings, leave the parameter unhinted or make it `serde_json::Value` in `port.rs` and run
+  `refresh`: the string arrives as `{"$utf16": [code units]}`, and returning that marker hands
+  Python back the same string.
 - **Letters**: `str.isalpha` takes letters only, where Rust's `char::is_alphanumeric` also takes
   digits and more. Match the original's rule by general category.
 - **numpy**: `record` cannot generate `np.ndarray` arguments. Record the app instead, or port the
