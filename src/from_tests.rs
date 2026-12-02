@@ -564,7 +564,7 @@ const JS_CAPTURE: &str = r#"// rust-anything record --from-tests: removed when t
     if (cur && cur.out === __raOut) return cur
     const rawCap = globalThis.Number(globalThis.process?.env?.RUST_ANYTHING_CAPTURE_MAX_BYTES)
     const cap = globalThis.Number.isFinite(rawCap) && rawCap > 0 ? rawCap : __DEFAULT_CAP__
-    const next = { out: __raOut, fd: null, bytes: 0, cap, capped: false, seen: new globalThis.Map() }
+    const next = { out: __raOut, fd: null, cap, capped: false, seen: new globalThis.Map() }
     if (globalThis.process?.once) {
       globalThis.process.once('exit', () => {
         if (next.fd !== null) {
@@ -579,7 +579,6 @@ const JS_CAPTURE: &str = r#"// rust-anything record --from-tests: removed when t
   const __raOpen = () => {
     if (__raState.fd === null) {
       __raState.fd = __raFs.openSync(__raOut, 'a')
-      try { __raState.bytes = __raFs.fstatSync(__raState.fd).size } catch {}
     }
     return __raState.fd
   }
@@ -601,12 +600,12 @@ __CODEC__
             if (seen.size < __raMaxSeen) seen.add(line)
             const buf = globalThis.Buffer.from(line + '\n', 'utf8')
             const fd = __raOpen()
-            if (__raState.bytes + buf.length > __raState.cap) {
+            const size = __raFs.fstatSync(fd).size
+            if (size + buf.length > __raState.cap) {
               __raState.capped = true
               __raFs.writeSync(fd, '{"__ra_capped":true}\n')
             } else {
               __raFs.writeSync(fd, buf)
-              __raState.bytes += buf.length
             }
           }
         } catch {}
@@ -732,7 +731,6 @@ _LOCK = threading.Lock()
 _SEEN = {}
 _FH = None
 _PID = None
-_BYTES = 0
 _CAPPED = False
 
 
@@ -752,7 +750,7 @@ atexit.register(_close)
 
 
 def _record_line(name, line):
-    global _FH, _PID, _BYTES, _CAPPED
+    global _FH, _PID, _CAPPED
     with _LOCK:
         if _CAPPED or not _OUT:
             return
@@ -774,19 +772,15 @@ def _record_line(name, line):
         if len(seen) < _MAX_SEEN:
             seen.add(line)
         if _FH is None:
-            _FH = open(_OUT, "a", encoding="utf-8", newline="\n")
-            try:
-                _BYTES = os.fstat(_FH.fileno()).st_size
-            except Exception:
-                _BYTES = 0
+            _FH = open(_OUT, "a", buffering=1, encoding="utf-8", newline="\n")
         nbytes = len(line.encode("utf-8")) + 1
-        if _BYTES + nbytes > _CAP:
+        size = os.fstat(_FH.fileno()).st_size
+        if size + nbytes > _CAP:
             _CAPPED = True
             _FH.write('{"__ra_capped":true}\n')
             _FH.flush()
             return
         _FH.write(line + "\n")
-        _BYTES += nbytes
 
 
 def _wrap(name, orig):
