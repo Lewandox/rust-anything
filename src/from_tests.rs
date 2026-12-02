@@ -86,6 +86,7 @@ pub const TEST_INPUTS: &str = "test-inputs.jsonl";
 pub const MAX_BYTES_ENV: &str = "RUST_ANYTHING_CAPTURE_MAX_BYTES";
 const DEFAULT_MAX_BYTES: u64 = 1024 * 1024 * 1024;
 const MAX_SEEN_PER_FN: usize = 100_000;
+const MAX_SEEN_BYTES: usize = 64 * 1024 * 1024;
 const BACKUP: &str = ".rust-anything-backup";
 /// Why `record --sandbox` refuses `--from-tests`.
 pub const NOT_SANDBOXED: &str = "`--sandbox` does not combine with `--from-tests`: the project's \
@@ -500,6 +501,7 @@ fn instrument_js(m: &Manifest, skipped: &mut Vec<String>) -> Result<Restore> {
     let capture = JS_CAPTURE
         .replace("__CODEC__", &js_codec())
         .replace("__MAX_SEEN__", &MAX_SEEN_PER_FN.to_string())
+        .replace("__MAX_SEEN_BYTES__", &MAX_SEEN_BYTES.to_string())
         .replace("__DEFAULT_CAP__", &DEFAULT_MAX_BYTES.to_string());
     for (file, names) in by_file.into_values() {
         let path = m.root.join(file);
@@ -558,13 +560,14 @@ const JS_CAPTURE: &str = r#"// rust-anything record --from-tests: removed when t
   const __raFs = globalThis.process?.getBuiltinModule?.('node:fs')
   const __raOut = globalThis.process?.env?.RUST_ANYTHING_CAPTURE
   const __raMaxSeen = __MAX_SEEN__
+  const __raMaxSeenBytes = __MAX_SEEN_BYTES__
   const __raState = (() => {
     const key = globalThis.Symbol.for('rust-anything.capture')
     const cur = globalThis[key]
     if (cur && cur.out === __raOut) return cur
     const rawCap = globalThis.Number(globalThis.process?.env?.RUST_ANYTHING_CAPTURE_MAX_BYTES)
     const cap = globalThis.Number.isFinite(rawCap) && rawCap > 0 ? rawCap : __DEFAULT_CAP__
-    const next = { out: __raOut, fd: null, bytes: 0, cap, capped: false, seen: new globalThis.Map() }
+    const next = { out: __raOut, fd: null, cap, capped: false, seen: new globalThis.Map(), seenBytes: 0 }
     if (globalThis.process?.once) {
       globalThis.process.once('exit', () => {
         if (next.fd !== null) {
@@ -577,10 +580,7 @@ const JS_CAPTURE: &str = r#"// rust-anything record --from-tests: removed when t
     return next
   })()
   const __raOpen = () => {
-    if (__raState.fd === null) {
-      __raState.fd = __raFs.openSync(__raOut, 'a')
-      try { __raState.bytes = __raFs.fstatSync(__raState.fd).size } catch {}
-    }
+    if (__raState.fd === null) __raState.fd = __raFs.openSync(__raOut, 'a')
     return __raState.fd
   }
   // The built-in name of a typed array, which a subclass cannot change.
@@ -598,15 +598,17 @@ __CODEC__
             __raState.seen.set(name, seen)
           }
           if (!seen.has(line)) {
-            if (seen.size < __raMaxSeen) seen.add(line)
             const buf = globalThis.Buffer.from(line + '\n', 'utf8')
+            if (seen.size < __raMaxSeen && __raState.seenBytes < __raMaxSeenBytes) {
+              seen.add(line)
+              __raState.seenBytes += buf.length
+            }
             const fd = __raOpen()
-            if (__raState.bytes + buf.length > __raState.cap) {
+            if (__raFs.fstatSync(fd).size + buf.length > __raState.cap) {
               __raState.capped = true
               __raFs.writeSync(fd, '{"__ra_capped":true}\n')
             } else {
               __raFs.writeSync(fd, buf)
-              __raState.bytes += buf.length
             }
           }
         } catch {}
@@ -699,6 +701,7 @@ fn python_hook() -> String {
         .unwrap_or("def enc(v, stack=()):\n    return v\n");
     let tail = PY_HOOK_TAIL
         .replace("__MAX_SEEN__", &MAX_SEEN_PER_FN.to_string())
+        .replace("__MAX_SEEN_BYTES__", &MAX_SEEN_BYTES.to_string())
         .replace("__DEFAULT_CAP__", &DEFAULT_MAX_BYTES.to_string());
     format!("{PY_HOOK_HEAD}\n{enc}\n{tail}")
 }
@@ -722,6 +725,7 @@ const PY_HOOK_TAIL: &str = r#"
 _OUT = os.environ.get("RUST_ANYTHING_CAPTURE")
 _WANT = json.loads(os.environ.get("RUST_ANYTHING_CAPTURE_FUNCS") or "{}")
 _MAX_SEEN = __MAX_SEEN__
+_MAX_SEEN_BYTES = __MAX_SEEN_BYTES__
 try:
     _CAP = int(os.environ.get("RUST_ANYTHING_CAPTURE_MAX_BYTES") or __DEFAULT_CAP__)
     if _CAP <= 0:
@@ -732,7 +736,7 @@ _LOCK = threading.Lock()
 _SEEN = {}
 _FH = None
 _PID = None
-_BYTES = 0
+_SEEN_BYTES = 0
 _CAPPED = False
 
 
@@ -752,7 +756,7 @@ atexit.register(_close)
 
 
 def _record_line(name, line):
-    global _FH, _PID, _BYTES, _CAPPED
+    global _FH, _PID, _SEEN_BYTES, _CAPPED
     with _LOCK:
         if _CAPPED or not _OUT:
             return
@@ -771,22 +775,17 @@ def _record_line(name, line):
             _SEEN[name] = seen
         if line in seen:
             return
-        if len(seen) < _MAX_SEEN:
-            seen.add(line)
-        if _FH is None:
-            _FH = open(_OUT, "a", encoding="utf-8", newline="\n")
-            try:
-                _BYTES = os.fstat(_FH.fileno()).st_size
-            except Exception:
-                _BYTES = 0
         nbytes = len(line.encode("utf-8")) + 1
-        if _BYTES + nbytes > _CAP:
+        if len(seen) < _MAX_SEEN and _SEEN_BYTES < _MAX_SEEN_BYTES:
+            seen.add(line)
+            _SEEN_BYTES += nbytes
+        if _FH is None:
+            _FH = open(_OUT, "a", encoding="utf-8", newline="\n", buffering=1)
+        if os.fstat(_FH.fileno()).st_size + nbytes > _CAP:
             _CAPPED = True
             _FH.write('{"__ra_capped":true}\n')
-            _FH.flush()
             return
         _FH.write(line + "\n")
-        _BYTES += nbytes
 
 
 def _wrap(name, orig):
@@ -1192,6 +1191,7 @@ mod tests {
             allocator: Default::default(),
             float_tolerance: None,
             ignore_key_order: false,
+            messages: false,
             end_state: None,
         };
         let crate_dir = root.join("port");
@@ -1208,6 +1208,72 @@ mod tests {
         assert_eq!(cap.per_function.get("add"), Some(&11));
         assert_eq!(cap.stopped_at_bytes, None);
         assert_eq!(cap.capped_notice(), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn python_hook_keeps_forked_worker_calls_once() {
+        let Some(py) = find_python() else {
+            return;
+        };
+        let root = std::env::temp_dir().join(format!(
+            "rust-anything-from-tests-py-fork-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(
+            root.join("lib.py"),
+            "def add(a: int, b: int) -> int:\n    return a + b\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("test_fork.py"),
+            "import multiprocessing\n\
+             from lib import add\n\
+             add(1, 2)\n\
+             p = multiprocessing.get_context('fork').Process(target=add, args=(3, 4))\n\
+             p.start()\n\
+             p.join()\n\
+             assert p.exitcode == 0\n\
+             add(5, 6)\n",
+        )
+        .unwrap();
+        let m = Manifest {
+            schema: String::new(),
+            root: root.clone(),
+            root_written: None,
+            unit: "lib.py".into(),
+            language: Lang::Python,
+            kind: crate::bridge::Kind::Pyo3,
+            crate_name: "lib-rs".into(),
+            exports: vec![crate::ts::exports::ExportedFn {
+                name: "add".into(),
+                file: "lib.py".into(),
+                line: 1,
+                ..Default::default()
+            }],
+            classes: Vec::new(),
+            js_only: Vec::new(),
+            batches: Vec::new(),
+            allocator: Default::default(),
+            float_tolerance: None,
+            ignore_key_order: false,
+            messages: false,
+            end_state: None,
+        };
+        let crate_dir = root.join("port");
+        save_manifest(&crate_dir, &m);
+        let (cap, stats) = capture_with_max_bytes(
+            &crate_dir,
+            &[py.into(), "test_fork.py".into()],
+            DEFAULT_MAX_BYTES,
+        )
+        .unwrap();
+        let _ = std::fs::remove_dir_all(&root);
+        assert!(cap.tests_passed);
+        assert_eq!(stats.lines, 3);
+        assert_eq!(cap.per_function.get("add"), Some(&3));
     }
 
     #[test]
@@ -1282,6 +1348,7 @@ mod tests {
                 allocator: Default::default(),
                 float_tolerance: None,
                 ignore_key_order: false,
+                messages: false,
                 end_state: None,
             };
             let crate_dir = root.join("port");
